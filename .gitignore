@@ -1,0 +1,9 @@
+# Upload only the files named here. Everything else, including sent_log.csv
+# (candidate email addresses), stays on your computer.
+*
+!.gitignore
+!send_form.py
+!.github/
+.github/*
+!.github/workflows/
+!.github/workflows/build.yml

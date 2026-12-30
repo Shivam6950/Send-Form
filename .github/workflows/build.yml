@@ -1,0 +1,26 @@
+name: Build SendForm.exe
+on:
+  push:
+    branches: [main]
+    paths: [send_form.py, .github/workflows/build.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pywin32 pyinstaller
+      - name: Stamp the version into the app
+        shell: bash
+        run: printf 'REPO = "%s"\nVERSION = "v%s"\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_NUMBER" > build_info.py
+      - run: pyinstaller --onefile --noconsole --name SendForm --hidden-import win32timezone send_form.py
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" dist/SendForm.exe --title "v$GITHUB_RUN_NUMBER" --notes "$GITHUB_SHA" --latest
