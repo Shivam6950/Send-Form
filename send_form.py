@@ -13,7 +13,7 @@ from tkinter import messagebox
 import win32com.client
 
 try:
-    from build_info import REPO, VERSION  # written by GitHub when it builds the .exe
+    from build_info import REPO, VERSION  # type: ignore  # file is created by GitHub at build time
 except ImportError:
     REPO, VERSION = "", ""  # run or built on your own computer: no update check
 
@@ -21,13 +21,14 @@ except ImportError:
 ACCOUNT = "hrops@heliostechlabs.com"  # the Outlook mailbox to use; "" means the default one
 SKIP_DOMAIN = "heliostechlabs.com"    # colleagues are never treated as candidates
 FORM_LINK = "https://forms.gle/is9zNu8SfZGTqngB8"
-LINK_TEXT = "Full Stack Development (AI)"  # what candidates see and click
+LINK_TEXT = FORM_LINK  # what candidates see and click
 MESSAGE = """Dear {name},
 
 Thank you for sharing your resume and applying for Full Stack Developer Intern.
+
 To proceed further with your application, please fill out the Google Form below:
 
-{link}
+Link : {link}
 
 Kindly submit it. Our team will review your responses and get in touch with you about the next steps.
 
