@@ -8,9 +8,11 @@ import tkinter as tk
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 import win32com.client
+from openpyxl import Workbook
+from openpyxl.styles import Font
 
 try:
     from build_info import REPO, VERSION  # type: ignore  # file is created by GitHub at build time
@@ -37,8 +39,13 @@ Kanika Sharma
 HR Executive
 Helios Tech Labs"""
 SUBJECT_MUST_CONTAIN = "full stack"  # ignores capitals, spaces and hyphens
+# Sheet 3: subjects with any of these whole words count as tech applications
+TECH_WORDS = (r"full[\s\-_]*stack|front[\s\-_]*end|back[\s\-_]*end|developer|development|engineer|software|"
+              r"web|python|java|javascript|react|node|data|machine learning|ai|ml|intern|internship")
 # -----------------------
 
+SENT_TAG = "Form sent"  # Outlook category shown on answered emails in the Inbox
+GREEN = 5               # Outlook's number for a green category
 RESUME_TYPES = (".pdf", ".doc", ".docx", ".rtf", ".odt")
 SENT, OUTBOX, INBOX, MAIL_ITEM = 5, 4, 6, 43  # Outlook's own numbers for these
 # Keep the records next to the .exe (or next to this file when run with Python).
@@ -46,6 +53,8 @@ APP_FILE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).r
 LOG_FILE = APP_FILE.with_name("sent_log.csv")
 OLD_FILE = APP_FILE.with_name("sent.json")  # record kept by the earlier version
 COLUMNS = ["email", "subject", "received", "sent"]
+REPORT_FILE = APP_FILE.with_name("candidates.xlsx")
+SHEET_NAMES = ("Sheet1 Applications", "Sheet2 Resume only", "Sheet3 No resume")
 DELAY_MS = 3000
 MAX_FAILS_IN_A_ROW = 3  # this many together suggests Outlook itself has a problem
 
@@ -135,24 +144,131 @@ def simple(text):
     return re.sub(r"[\s\-_]", "", text.lower())
 
 
+def has_resume(mail):
+    return any(a.FileName.lower().endswith(RESUME_TYPES) for a in mail.Attachments)
+
+
+def parse_date(text):
+    """Turn DD-MM-YYYY into a date that is not in the future."""
+    try:
+        start = datetime.strptime(text.strip().replace("/", "-"), "%d-%m-%Y").date()
+    except ValueError:
+        raise ValueError("Enter the starting date as DD-MM-YYYY, for example 01-12-2026.") from None
+    if start > datetime.now().date():
+        raise ValueError("The starting date is in the future.")
+    return start
+
+
+def since(mails, start):
+    """Emails received from the start date until now. Expects newest first."""
+    for mail in mails:
+        received = getattr(mail, "ReceivedTime", None)
+        if received is None:
+            continue
+        if received.date() < start:
+            break
+        yield mail
+
+
+def counter_text(batch):
+    """How many emails were sent successfully: this run, today and altogether."""
+    log = read_log()
+    today = sum(row["sent"].startswith(local_time()[:10]) for row in log)
+    return f"Sent successfully   |   this batch: {batch}   |   today: {today}   |   total: {len(log)}"
+
+
+def sort_sheets(mails, sent):
+    """Rows for the three sheets. Each person appears on one sheet only."""
+    found = ({}, {}, {})  # address -> row, one dictionary per sheet
+    for mail in mails:
+        if mail.Class != MAIL_ITEM:
+            continue
+        subject = mail.Subject or ""
+        if is_application(mail):
+            number = 0
+        elif has_resume(mail):
+            number = 1
+        elif simple(SUBJECT_MUST_CONTAIN) in simple(subject) or re.search(rf"\b({TECH_WORDS})\b", subject, re.I):
+            number = 2
+        else:
+            continue
+        address, name = reply_address(mail)
+        if "noreply" in simple(address) or address.endswith("@" + SKIP_DOMAIN):
+            continue
+        found[number].setdefault(address, [candidate_name({"name": name}), address, subject,
+                                           local_time(mail.ReceivedTime), "Yes" if address in sent else "No"])
+    return [[row for address, row in sheet.items() if not any(address in earlier for earlier in found[:number])]
+            for number, sheet in enumerate(found)]
+
+
+def write_report(sheets):
+    """Save the three sheets to candidates.xlsx, replacing the previous one."""
+    book = Workbook()
+    book.remove(book.active)
+    for title, rows in zip(SHEET_NAMES, sheets):
+        sheet = book.create_sheet(title)
+        sheet.append(["Name", "Email", "Subject", "Received", "Form sent"])
+        for row in rows:
+            sheet.append([re.sub(r"[\x00-\x1f]", " ", value) for value in row])
+            for cell in sheet[sheet.max_row]:
+                cell.data_type = "s"  # plain text: never run a subject as an Excel formula
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        for column, width in zip("ABCDE", (24, 34, 60, 20, 11)):
+            sheet.column_dimensions[column].width = width
+        sheet.freeze_panes = "A2"
+    book.save(REPORT_FILE)
+
+
+def is_application(mail):
+    """A normal email with the right subject and a resume attached."""
+    subject = getattr(mail, "Subject", "") or ""
+    if mail.Class != MAIL_ITEM or simple(SUBJECT_MUST_CONTAIN) not in simple(subject):
+        return False
+    return has_resume(mail)
+
+
+def reply_address(mail):
+    """Where a reply would go (Reply-To if there is one), and that person's name."""
+    if mail.ReplyRecipients.Count:
+        who = mail.ReplyRecipients.Item(1)
+        return who.Address.lower(), who.Name
+    return mail.SenderEmailAddress.lower(), mail.SenderName
+
+
+def tag(mail):
+    """Label an Inbox email so it is visibly answered. Never interrupts sending."""
+    try:
+        current = mail.Categories or ""
+        if SENT_TAG not in current:
+            mail.Categories = f"{current}, {SENT_TAG}" if current else SENT_TAG
+            mail.Save()
+    except Exception:
+        pass
+
+
+def tag_answered(namespace, mails, sent):
+    """Tag applications answered earlier, including ones sent before tagging existed."""
+    try:
+        if SENT_TAG not in [c.Name for c in namespace.Categories]:
+            namespace.Categories.Add(SENT_TAG, GREEN)
+    except Exception:
+        pass  # the tag still works, only without its colour
+    for mail in mails:
+        if is_application(mail) and reply_address(mail)[0] in sent:
+            tag(mail)
+
+
 def pick(mails, sent, me, limit):
     """Newest first: one email per new candidate who attached a resume."""
     chosen, seen = [], set(sent) | {me}
     for mail in mails:
         if len(chosen) >= limit:
             break
-        subject = getattr(mail, "Subject", "") or ""
-        if mail.Class != MAIL_ITEM or simple(SUBJECT_MUST_CONTAIN) not in simple(subject):
+        if not is_application(mail):
             continue
-        if not any(a.FileName.lower().endswith(RESUME_TYPES) for a in mail.Attachments):
-            continue
-        # A reply goes to Reply-To when there is one, so check that address.
-        if mail.ReplyRecipients.Count:
-            who = mail.ReplyRecipients.Item(1)
-            address, name = who.Address, who.Name
-        else:
-            address, name = mail.SenderEmailAddress, mail.SenderName
-        address = address.lower()
+        address, name = reply_address(mail)
+        subject = mail.Subject or ""
         if address in seen or "noreply" in simple(address) or address.endswith("@" + SKIP_DOMAIN):
             continue
         seen.add(address)
@@ -163,12 +279,14 @@ def pick(mails, sent, me, limit):
 
 def send_reply(namespace, mail_id, name):
     """Reply to one email, keeping the candidate's message quoted underneath."""
-    reply = namespace.GetItemFromID(mail_id).Reply()
+    original = namespace.GetItemFromID(mail_id)
+    reply = original.Reply()
     text = build_body(name) + "<br><br>"
     body, found = re.subn(r"<body[^>]*>", lambda m: m.group(0) + text, reply.HTMLBody,
                           count=1, flags=re.IGNORECASE)
     reply.HTMLBody = body if found else text + reply.HTMLBody
     reply.Send()
+    tag(original)
 
 
 def offer_update():
@@ -214,36 +332,74 @@ class App:
         root.title(f"Send form to candidates {VERSION}".strip())
         top = tk.Frame(root)
         top.pack(padx=10, pady=10)
+        tk.Label(top, text="From date (DD-MM-YYYY):").pack(side="left")
+        self.start = tk.Entry(top, width=12)
+        self.start.pack(side="left", padx=5)
         tk.Label(top, text="How many candidates:").pack(side="left")
         self.count = tk.Entry(top, width=6)
         self.count.insert(0, "50")
         self.count.pack(side="left", padx=5)
         tk.Button(top, text="1. Show list", command=self.show).pack(side="left", padx=5)
-        self.send_button = tk.Button(top, text="2. Send form", command=self.send, state="disabled")
+        self.send_button = tk.Button(top, text="2. Send form (Sheet 1)", command=self.send, state="disabled")
         self.send_button.pack(side="left")
-        self.list = tk.Listbox(root, width=90, height=20)
-        self.list.pack(padx=10)
+        self.tabs = ttk.Notebook(root)
+        self.tabs.pack(padx=10, fill="both", expand=True)
+        self.lists = []
+        for title in SHEET_NAMES:
+            box = tk.Listbox(self.tabs, width=120, height=20)
+            self.tabs.add(box, text=title)
+            self.lists.append(box)
+        self.list, self.sheets = self.lists[0], None
         self.status = tk.Label(root, text=last_sent_text())
         self.status.pack(pady=5)
+        self.counter = tk.Label(root, text=counter_text(0), font=("Segoe UI", 11, "bold"), fg="dark green")
+        self.counter.pack(pady=(0, 8))
 
     def show(self):
         try:
+            start = parse_date(self.start.get())
             limit = int(self.count.get())
             self.status["text"] = "Reading Outlook, please wait..."
             self.root.update()
             self.namespace, store = open_outlook()
-            mails = store.GetDefaultFolder(INBOX).Items
-            mails.Sort("[ReceivedTime]", True)
-            self.queue = pick(mails, already_emailed(store), ACCOUNT.lower(), limit)
+            items = store.GetDefaultFolder(INBOX).Items
+            items.Sort("[ReceivedTime]", True)
+            mails = list(since(items, start))
+            sent = already_emailed(store)
+            tag_answered(self.namespace, mails, sent)
+            self.queue = pick(mails, sent, ACCOUNT.lower(), limit)
+            self.sheets = sort_sheets(mails, sent)
         except Exception as error:
             messagebox.showerror("Could not load", str(error))
             return
-        self.list.delete(0, "end")
+        for box in self.lists:
+            box.delete(0, "end")
         for _, address, subject, received, name in self.queue:
             self.list.insert("end", f"Dear {name}   |   {address}   |   {subject}   |   {received}")
-        self.status["text"] = (f"{len(self.queue)} new candidates. Check the list before sending.\n"
+        for box, rows in zip(self.lists[1:], self.sheets[1:]):
+            for name, address, subject, received, done in rows:
+                box.insert("end", f"{name}   |   {address}   |   {subject}   |   {received}   |   Form sent: {done}")
+        counts = (len(self.queue), len(self.sheets[1]), len(self.sheets[2]))
+        for box, title, count in zip(self.lists, SHEET_NAMES, counts):
+            self.tabs.tab(box, text=f"{title} ({count})")
+        self.status["text"] = (f"{len(self.queue)} new candidates on Sheet 1. Check the list before sending.\n"
                                + last_sent_text())
         self.send_button["state"] = "normal" if self.queue else "disabled"
+        self.save_report()
+
+    def save_report(self):
+        if not self.sheets:
+            return
+        done = load_sent()
+        for rows in self.sheets:
+            for row in rows:
+                if row[1] in done:
+                    row[4] = "Yes"
+        try:
+            write_report(self.sheets)
+        except OSError:
+            messagebox.showwarning("Excel file not saved",
+                                   f"Close {REPORT_FILE.name} in Excel, then click Show list again to update it.")
 
     def send(self):
         if not messagebox.askyesno("Confirm", f"Send the form to {len(self.queue)} candidates?"):
@@ -255,6 +411,7 @@ class App:
             return
         self.send_button["state"] = "disabled"
         self.sent_count, self.failed, self.fails_in_a_row = 0, [], 0
+        self.counter["text"] = counter_text(0)
         self.send_next(0)
 
     def send_next(self, index):
@@ -275,6 +432,7 @@ class App:
             self.fails_in_a_row = 0
             try:
                 add_to_log(address, subject, received)
+                self.counter["text"] = counter_text(self.sent_count)
             except OSError as error:
                 self.finish(f"Stopped: {address} was sent but could not be recorded ({error}).")
                 return
@@ -289,6 +447,7 @@ class App:
             pass  # Outlook will send on its own schedule
         summary = f"{reason} {self.sent_count} emails handed to Outlook, {len(self.failed)} failed."
         self.status["text"] = summary + "\n" + last_sent_text()
+        self.save_report()
         if self.failed:
             for line in self.failed:
                 self.list.insert("end", "FAILED   |   " + line)
